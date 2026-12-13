@@ -42,6 +42,15 @@ class NotifListener : NotificationListenerService() {
 
     override fun onListenerConnected() {
         Log.d(TAG, "listener tersambung")
+        // Sinkronkan navigasi yang sudah berjalan saat listener aktif kembali.
+        // Tanpa ini, Maps bisa tidak mem-posting ulang notifikasi setelah aplikasi dibuka.
+        try {
+            activeNotifications
+                ?.filter { it.packageName in mapsPkgs }
+                ?.forEach { onNotificationPosted(it) }
+        } catch (e: Exception) {
+            Log.e(TAG, "gagal sinkron notifikasi Maps aktif", e)
+        }
     }
 
     override fun onNotificationPosted(sbn: StatusBarNotification) {
