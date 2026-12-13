@@ -76,8 +76,15 @@ object BleManager {
         stopScan()
         if (address.isBlank()) return
         wantConnect = true
-        gatt?.close(); gatt = null
-        val dev = adapter?.getRemoteDevice(address) ?: run { AppState.status = "Bluetooth mati"; return }
+        AppState.connected = false
+        rx = null; tx = null; iconHash = 0
+        synchronized(queue) { queue.clear(); writing = false }
+        rxBuf.clear()
+        gatt?.disconnect()
+        gatt?.close()
+        gatt = null
+        val dev = try { adapter?.getRemoteDevice(address) } catch (_: IllegalArgumentException) { null }
+            ?: run { AppState.status = "Alamat perangkat BLE tidak valid / Bluetooth mati"; return }
         AppState.status = "Menghubungkan…"
         gatt = dev.connectGatt(ctx, false, cb, BluetoothDevice.TRANSPORT_LE)
     }
@@ -91,42 +98,79 @@ object BleManager {
 
     private val cb = object : BluetoothGattCallback() {
         override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
-            if (newState == BluetoothProfile.STATE_CONNECTED) {
-                main.post { AppState.status = "Terhubung, menyiapkan…" }
-                g.requestMtu(185)
-            } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+            if (g !== gatt) { g.close(); return }
+            if (status == BluetoothGatt.GATT_SUCCESS && newState == BluetoothProfile.STATE_CONNECTED) {
+                main.post {
+                    AppState.connected = false
+                    AppState.status = "Terhubung, menyiapkan layanan…"
+                }
+                // Jangan bergantung pada callback MTU: beberapa perangkat menolak requestMtu.
+                if (!g.requestMtu(185)) g.discoverServices()
+            } else if (newState == BluetoothProfile.STATE_DISCONNECTED || status != BluetoothGatt.GATT_SUCCESS) {
                 g.close()
                 if (g === gatt) gatt = null
                 rx = null; tx = null; iconHash = 0
                 synchronized(queue) { queue.clear(); writing = false }
                 main.post {
                     AppState.connected = false
-                    AppState.status = if (wantConnect) "Terputus, mencoba lagi…" else "Belum terhubung"
+                    AppState.status = if (wantConnect) "Koneksi gagal/terputus, mencoba lagi…" else "Belum terhubung"
                 }
                 if (wantConnect) {
                     val addr = AppState.deviceAddress
-                    main.postDelayed({ if (wantConnect && gatt == null) connect(addr) }, 3000)
+                    main.postDelayed({ if (wantConnect && gatt == null && addr.isNotBlank()) connect(addr) }, 3000)
                 }
             }
         }
 
-        override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) { g.discoverServices() }
+        override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) {
+            if (g === gatt) g.discoverServices()
+        }
 
         override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
+            if (g !== gatt) return
+            if (status != BluetoothGatt.GATT_SUCCESS) {
+                main.post { AppState.connected = false; AppState.status = "Gagal membaca layanan BLE ($status)" }
+                return
+            }
             val svc = g.getService(Protocol.SERVICE)
             rx = svc?.getCharacteristic(Protocol.RX)
             tx = svc?.getCharacteristic(Protocol.TX)
-            if (rx == null) { main.post { AppState.status = "Service WA-NOTIF tidak ditemukan (UUID beda?)" }; return }
-            val t = tx
-            val d = t?.getDescriptor(Protocol.CCCD)
-            if (t != null && d != null) {
-                g.setCharacteristicNotification(t, true)
-                if (Build.VERSION.SDK_INT >= 33) g.writeDescriptor(d, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
-                else { d.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE; g.writeDescriptor(d) }
-            } else ready()
+            if (rx == null || tx == null) {
+                rx = null; tx = null
+                main.post {
+                    AppState.connected = false
+                    AppState.status = "UUID layanan/karakteristik WA-NOTIF tidak lengkap"
+                }
+                return
+            }
+            val t = tx!!
+            val d = t.getDescriptor(Protocol.CCCD)
+            if (d == null) {
+                main.post { AppState.connected = false; AppState.status = "Descriptor notifikasi BLE (CCCD) tidak ditemukan" }
+                return
+            }
+            if (!g.setCharacteristicNotification(t, true)) {
+                main.post { AppState.connected = false; AppState.status = "Gagal mengaktifkan notifikasi BLE" }
+                return
+            }
+            if (Build.VERSION.SDK_INT >= 33) {
+                val result = g.writeDescriptor(d, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
+                if (result != BluetoothStatusCodes.SUCCESS) {
+                    main.post { AppState.connected = false; AppState.status = "Gagal mendaftarkan notifikasi BLE ($result)" }
+                }
+            } else {
+                d.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                if (!g.writeDescriptor(d)) {
+                    main.post { AppState.connected = false; AppState.status = "Gagal mendaftarkan notifikasi BLE" }
+                }
+            }
         }
 
-        override fun onDescriptorWrite(g: BluetoothGatt, d: BluetoothGattDescriptor, status: Int) { ready() }
+        override fun onDescriptorWrite(g: BluetoothGatt, d: BluetoothGattDescriptor, status: Int) {
+            if (g !== gatt) return
+            if (status == BluetoothGatt.GATT_SUCCESS) ready()
+            else main.post { AppState.connected = false; AppState.status = "Notifikasi BLE gagal diaktifkan ($status)" }
+        }
 
         override fun onCharacteristicWrite(g: BluetoothGatt, c: BluetoothGattCharacteristic, status: Int) {
             synchronized(queue) { writing = false }
@@ -135,12 +179,22 @@ object BleManager {
 
         @Deprecated("tetap dipanggil di API 33+ lewat implementasi default")
         override fun onCharacteristicChanged(g: BluetoothGatt, c: BluetoothGattCharacteristic) {
-            val s = c.value?.toString(Charsets.US_ASCII) ?: return
-            main.post {
-                rxBuf.append(s)
-                main.removeCallbacks(flushRx)
-                main.postDelayed(flushRx, 150)      // balasan ESP tanpa newline: dianggap selesai setelah jeda 150 ms
-            }
+            c.value?.let { appendNotification(it) }
+        }
+
+        // Android 13+ menyediakan payload langsung pada callback ini.
+        override fun onCharacteristicChanged(g: BluetoothGatt, c: BluetoothGattCharacteristic, value: ByteArray) {
+            appendNotification(value)
+        }
+    }
+
+    private fun appendNotification(value: ByteArray) {
+        if (value.isEmpty()) return
+        val chunk = value.toString(Charsets.US_ASCII)
+        main.post {
+            rxBuf.append(chunk)
+            main.removeCallbacks(flushRx)
+            main.postDelayed(flushRx, 150)
         }
     }
 
@@ -150,6 +204,7 @@ object BleManager {
     }
 
     private fun ready() {
+        if (gatt == null || rx == null || tx == null) return
         main.post {
             AppState.connected = true
             AppState.status = "Terhubung ke ${AppState.deviceName.ifBlank { AppState.deviceAddress }}"
