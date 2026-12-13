@@ -52,7 +52,15 @@ fun requiredPerms(): Array<String> {
     return l.toTypedArray()
 }
 
-fun hasCorePerms(c: Context) = requiredPerms().all { ContextCompat.checkSelfPermission(c, it) == PackageManager.PERMISSION_GRANTED }
+// Koneksi BLE dan GPS tidak boleh bergantung pada izin telepon/riwayat panggilan/kontak.
+fun hasCorePerms(c: Context): Boolean {
+    val required = mutableListOf(Manifest.permission.ACCESS_FINE_LOCATION)
+    if (Build.VERSION.SDK_INT >= 31) {
+        required += Manifest.permission.BLUETOOTH_SCAN
+        required += Manifest.permission.BLUETOOTH_CONNECT
+    }
+    return required.all { ContextCompat.checkSelfPermission(c, it) == PackageManager.PERMISSION_GRANTED }
+}
 
 fun startBridge(c: Context) = ContextCompat.startForegroundService(c, Intent(c, BridgeService::class.java))
 
@@ -122,7 +130,8 @@ fun PermissionCard(ctx: Context, requestRuntime: () -> Unit) {
     CardBox("2. Izin notifikasi & akses") {
         Text(if (listenerOk) "Akses notifikasi (WA & Maps): AKTIF ✓" else "Akses notifikasi (WA & Maps): BELUM aktif")
         if (!listenerOk) Button(onClick = { ctx.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)) }) { Text("Buka pengaturan akses notifikasi") }
-        Text(if (runtimeOk) "Izin Bluetooth, lokasi, telepon, kontak: LENGKAP ✓" else "Izin Bluetooth / lokasi / telepon / kontak: BELUM lengkap")
+        Text(if (runtimeOk) "Izin wajib Bluetooth & lokasi: LENGKAP ✓" else "Izin wajib Bluetooth / lokasi: BELUM lengkap")
+        Text("Izin telepon dan kontak hanya untuk fitur identifikasi panggilan; tidak mengunci koneksi ESP atau navigasi.", style = MaterialTheme.typography.labelSmall)
         if (!runtimeOk) Button(onClick = requestRuntime) { Text("Beri izin") }
     }
 }
